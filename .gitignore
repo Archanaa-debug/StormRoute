@@ -1,0 +1,39 @@
+venv/
+__pycache__/
+*.py[cod]
+.env
+.env.*
+!.env.example
+backend/.env
+backend/db.sqlite3
+*.sqlite3-journal
+frontend/node_modules/
+frontend/dist/
+# Python virtual environments
+venv/
+.venv/
+
+# Python cache
+__pycache__/
+*.py[cod]
+
+# Environment variables
+.env
+.env.*
+!.env.example
+
+# Database
+*.sqlite3
+*.sqlite3-journal
+
+# Frontend dependencies and builds
+node_modules/
+dist/
+
+# IDE
+.vscode/
+.idea/
+
+# Operating system
+.DS_Store
+Thumbs.db
