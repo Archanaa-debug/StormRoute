@@ -1,5 +1,6 @@
 import hashlib
 import json
+import logging
 import requests
 
 from datetime import datetime, timedelta
@@ -11,6 +12,7 @@ from risk_engine.services import calculate_checkpoint_risk
 
 
 OPEN_METEO_URL = "https://api.open-meteo.com/v1/forecast"
+logger = logging.getLogger(__name__)
 _WEATHER_CACHE_TIMEOUT = 900
 _WEATHER_API_PARAMS = {
     "hourly": (
@@ -61,7 +63,19 @@ def _fetch_weather_data(checkpoints):
         params=params,
         timeout=60
     )
-    response.raise_for_status()
+    try:
+        response.raise_for_status()
+    except requests.HTTPError:
+        logger.error(
+            "Open-Meteo request failed: status=%s retry_after=%s "
+            "checkpoint_locations=%s response_body=%r",
+            response.status_code,
+            response.headers.get("Retry-After"),
+            len(checkpoints),
+            response.text[:500],
+        )
+        raise
+
     weather_data = _normalize_weather_locations(
         response.json(),
         len(checkpoints)

@@ -112,6 +112,9 @@ class WeatherServiceTests(SimpleTestCase):
     @patch("weather.services.requests.get")
     def test_failed_weather_response_is_not_cached(self, mock_get):
         response = self.response({})
+        response.status_code = 500
+        response.headers = {}
+        response.text = "provider failure"
         response.raise_for_status.side_effect = HTTPError("provider failure")
         mock_get.return_value = response
 
@@ -120,6 +123,29 @@ class WeatherServiceTests(SimpleTestCase):
                 fetch_weather_for_checkpoints([self.checkpoint])
 
         self.assertEqual(mock_get.call_count, 2)
+
+    @patch("weather.services.requests.get")
+    def test_http_429_is_logged_and_original_error_is_raised(self, mock_get):
+        response = self.response({})
+        response.status_code = 429
+        response.headers = {"Retry-After": "60"}
+        response.text = "x" * 501
+        error = HTTPError("429 Too Many Requests")
+        response.raise_for_status.side_effect = error
+        mock_get.return_value = response
+
+        with self.assertLogs("weather.services", level="ERROR") as captured:
+            with self.assertRaises(HTTPError) as raised:
+                fetch_weather_for_checkpoints([self.checkpoint])
+
+        self.assertIs(raised.exception, error)
+        log_message = captured.output[0]
+        self.assertIn("status=429", log_message)
+        self.assertIn("retry_after=60", log_message)
+        self.assertIn("checkpoint_locations=1", log_message)
+        self.assertIn("x" * 500, log_message)
+        self.assertNotIn("x" * 501, log_message)
+        self.assertNotIn("api.open-meteo.com", log_message)
 
     @patch("weather.services.requests.get")
     def test_different_coordinates_use_different_cache_entries(self, mock_get):
