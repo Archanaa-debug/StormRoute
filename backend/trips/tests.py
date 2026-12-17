@@ -36,12 +36,14 @@ class TripAnalysisEndpointTests(SimpleTestCase):
 
     @patch("trips.views.geocode_location")
     @patch("trips.views.get_routes")
+    @patch("trips.views.fetch_weather_data")
     @patch("trips.views.fetch_weather_for_checkpoints")
     @patch("trips.views.fetch_48_hour_forecast")
     def test_analysis_preserves_three_routes_and_associates_forecasts(
         self,
         mock_fetch_forecast,
         mock_fetch_weather,
+        mock_fetch_data,
         mock_get_routes,
         mock_geocode
     ):
@@ -55,7 +57,7 @@ class TripAnalysisEndpointTests(SimpleTestCase):
             make_route(3, 180)
         ]
 
-        def weather_for_all(checkpoints):
+        def weather_for_all(checkpoints, weather_data=None):
             return [
                 {
                     **checkpoint,
@@ -72,7 +74,12 @@ class TripAnalysisEndpointTests(SimpleTestCase):
 
         mock_fetch_weather.side_effect = weather_for_all
 
-        def forecast_for_all(checkpoints, start_datetime, load_weight):
+        def forecast_for_all(
+            checkpoints,
+            start_datetime,
+            load_weight,
+            weather_data=None
+        ):
             forecast_start = datetime(
                 2026, 12, 16, 10, tzinfo=timezone(timedelta(hours=5, minutes=30))
             )
@@ -103,6 +110,7 @@ class TripAnalysisEndpointTests(SimpleTestCase):
             ]
 
         mock_fetch_forecast.side_effect = forecast_for_all
+        mock_fetch_data.return_value = object()
 
         response = self.client.post(
             "/api/trips/analyze/",
@@ -139,8 +147,17 @@ class TripAnalysisEndpointTests(SimpleTestCase):
             49
         )
         mock_get_routes.assert_called_once()
+        mock_fetch_data.assert_called_once()
         mock_fetch_weather.assert_called_once()
         mock_fetch_forecast.assert_called_once()
+        self.assertIs(
+            mock_fetch_weather.call_args.kwargs["weather_data"],
+            mock_fetch_data.return_value
+        )
+        self.assertIs(
+            mock_fetch_forecast.call_args.kwargs["weather_data"],
+            mock_fetch_data.return_value
+        )
 
     @patch("trips.views.geocode_location")
     def test_invalid_trip_input_is_rejected_before_provider_calls(
@@ -204,12 +221,14 @@ class TripAnalysisEndpointTests(SimpleTestCase):
 
     @patch("trips.views.geocode_location")
     @patch("trips.views.get_routes")
+    @patch("trips.views.fetch_weather_data")
     @patch("trips.views.fetch_weather_for_checkpoints")
     @patch("trips.views.fetch_48_hour_forecast")
     def test_weather_failure_keeps_routes_but_withholds_recommendation(
         self,
         mock_fetch_forecast,
         mock_fetch_weather,
+        mock_fetch_data,
         mock_get_routes,
         mock_geocode
     ):
@@ -218,12 +237,9 @@ class TripAnalysisEndpointTests(SimpleTestCase):
             {"longitude": 78.5, "latitude": 12.3, "label": "Mysuru"}
         ]
         mock_get_routes.return_value = [make_route(1, 60)]
-        mock_fetch_weather.side_effect = requests.HTTPError(
-            "429 Too Many Requests"
-        )
-        mock_fetch_forecast.side_effect = ValueError(
-            "forecast unavailable"
-        )
+        error = requests.HTTPError("429 Too Many Requests")
+        error.response = Mock(status_code=429)
+        mock_fetch_data.side_effect = error
 
         response = self.client.post(
             "/api/trips/analyze/",
@@ -237,5 +253,12 @@ class TripAnalysisEndpointTests(SimpleTestCase):
         self.assertEqual(body["heatmap_status"], "unavailable")
         self.assertIsNone(body["recommendation"]["recommended_route"])
         self.assertNotIn("risk", body["routes"][0]["checkpoints"][0])
-        self.assertIn("429", body["weather_error"])
-        self.assertEqual(body["heatmap_error"], "forecast unavailable")
+        self.assertEqual(
+            body["weather_error"],
+            "Weather data is temporarily unavailable due to high demand. "
+            "Please try again later."
+        )
+        self.assertEqual(body["heatmap_error"], body["weather_error"])
+        mock_fetch_data.assert_called_once()
+        mock_fetch_weather.assert_not_called()
+        mock_fetch_forecast.assert_not_called()

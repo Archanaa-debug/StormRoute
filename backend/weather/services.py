@@ -3,7 +3,7 @@ import json
 import logging
 import requests
 
-from datetime import datetime, timedelta
+from datetime import date, datetime, timedelta
 from django.core.cache import cache
 import math
 from zoneinfo import ZoneInfo
@@ -24,10 +24,10 @@ _WEATHER_API_PARAMS = {
     ),
     "wind_speed_unit": "mph",
     "precipitation_unit": "inch",
-    "timezone": "Asia/Kolkata",
-    "forecast_days": 16
+    "timezone": "Asia/Kolkata"
 }
 
+_MAX_FORECAST_DAYS = 16
 INDIA_TIMEZONE = ZoneInfo("Asia/Kolkata")
 
 
@@ -40,48 +40,131 @@ def _weather_cache_key(params):
     return "stormroute:open-meteo:" + hashlib.sha256(cache_data).hexdigest()
 
 
-def _fetch_weather_data(checkpoints):
+def _required_forecast_days(
+    checkpoints,
+    start_datetime=None,
+    current_date=None
+):
+    if start_datetime is not None and start_datetime.tzinfo is None:
+        raise ValueError("Start datetime must include timezone.")
+
+    forecast_ends = []
+
+    for checkpoint in checkpoints:
+        estimated_arrival = checkpoint.get("estimated_arrival")
+
+        if estimated_arrival is None:
+            continue
+
+        arrival = datetime.fromisoformat(estimated_arrival)
+        if arrival.tzinfo is None:
+            raise ValueError("Checkpoint arrival time must include timezone.")
+        forecast_ends.append(arrival)
+
+    if start_datetime is not None:
+        forecast_ends.append(start_datetime + timedelta(hours=48))
+
+    if not forecast_ends:
+        return 1
+
+    if current_date is None:
+        current_date = datetime.now(INDIA_TIMEZONE).date()
+
+    forecast_end_date = max(forecast_ends).astimezone(INDIA_TIMEZONE).date()
+    forecast_days = max(1, (forecast_end_date - current_date).days + 1)
+
+    if forecast_days > _MAX_FORECAST_DAYS:
+        raise ValueError(
+            "Weather forecasts are unavailable because the requested trip "
+            "extends beyond Open-Meteo's 16-day forecast limit."
+        )
+
+    return forecast_days
+
+
+def _deduplicate_checkpoint_locations(checkpoints):
+    unique_checkpoints = []
+    checkpoint_indexes = []
+    indexes_by_coordinate = {}
+
+    for checkpoint in checkpoints:
+        coordinate = (
+            float(checkpoint["latitude"]),
+            float(checkpoint["longitude"])
+        )
+
+        if coordinate not in indexes_by_coordinate:
+            indexes_by_coordinate[coordinate] = len(unique_checkpoints)
+            unique_checkpoints.append(checkpoint)
+
+        checkpoint_indexes.append(indexes_by_coordinate[coordinate])
+
+    return unique_checkpoints, checkpoint_indexes
+
+
+def _fetch_weather_data(checkpoints, start_datetime=None):
+    unique_checkpoints, checkpoint_indexes = (
+        _deduplicate_checkpoint_locations(checkpoints)
+    )
+    forecast_days = _required_forecast_days(
+        checkpoints,
+        start_datetime
+    )
     params = {
         "latitude": ",".join(
             str(checkpoint["latitude"])
-            for checkpoint in checkpoints
+            for checkpoint in unique_checkpoints
         ),
         "longitude": ",".join(
             str(checkpoint["longitude"])
-            for checkpoint in checkpoints
+            for checkpoint in unique_checkpoints
         ),
+        "forecast_days": forecast_days,
         **_WEATHER_API_PARAMS
     }
     cache_key = _weather_cache_key(params)
     cached_weather_data = cache.get(cache_key)
 
-    if cached_weather_data is not None:
-        return cached_weather_data
-
-    response = requests.get(
-        OPEN_METEO_URL,
-        params=params,
-        timeout=60
-    )
-    try:
-        response.raise_for_status()
-    except requests.HTTPError:
-        logger.error(
-            "Open-Meteo request failed: status=%s retry_after=%s "
-            "checkpoint_locations=%s response_body=%r",
-            response.status_code,
-            response.headers.get("Retry-After"),
-            len(checkpoints),
-            response.text[:500],
+    if cached_weather_data is None:
+        response = requests.get(
+            OPEN_METEO_URL,
+            params=params,
+            timeout=60
         )
-        raise
+        try:
+            response.raise_for_status()
+        except requests.HTTPError:
+            logger.error(
+                "Open-Meteo request failed: status=%s retry_after=%s "
+                "checkpoint_locations=%s response_body=%r",
+                response.status_code,
+                response.headers.get("Retry-After"),
+                len(unique_checkpoints),
+                response.text[:500],
+            )
+            raise
 
-    weather_data = _normalize_weather_locations(
-        response.json(),
-        len(checkpoints)
-    )
-    cache.set(cache_key, weather_data, timeout=_WEATHER_CACHE_TIMEOUT)
-    return weather_data
+        cached_weather_data = _normalize_weather_locations(
+            response.json(),
+            len(unique_checkpoints)
+        )
+        cache.set(
+            cache_key,
+            cached_weather_data,
+            timeout=_WEATHER_CACHE_TIMEOUT
+        )
+
+    return [
+        cached_weather_data[index]
+        for index in checkpoint_indexes
+    ]
+
+
+def fetch_weather_data(checkpoints, start_datetime=None):
+    if not checkpoints:
+        return []
+
+    return _fetch_weather_data(checkpoints, start_datetime)
 
 
 def _normalize_weather_locations(weather_data, checkpoint_count):
@@ -124,7 +207,11 @@ def _hourly_value(hourly, field, index, checkpoint_number):
     return value
 
 
-def fetch_weather_for_checkpoints(checkpoints):
+def fetch_weather_for_checkpoints(
+    checkpoints,
+    start_datetime=None,
+    weather_data=None
+):
 
     """
     Fetch hourly weather forecasts for multiple route checkpoints.
@@ -136,7 +223,13 @@ def fetch_weather_for_checkpoints(checkpoints):
     if not checkpoints:
         return []
 
-    weather_data = _fetch_weather_data(checkpoints)
+    if weather_data is None:
+        weather_data = fetch_weather_data(checkpoints, start_datetime)
+    else:
+        weather_data = _normalize_weather_locations(
+            weather_data,
+            len(checkpoints)
+        )
 
     updated_checkpoints = []
 
@@ -243,7 +336,12 @@ def fetch_weather_for_checkpoints(checkpoints):
     return updated_checkpoints
 
 
-def fetch_48_hour_forecast(checkpoints, start_datetime, load_weight):
+def fetch_48_hour_forecast(
+    checkpoints,
+    start_datetime,
+    load_weight,
+    weather_data=None
+):
 
     """
     Fetch hourly weather forecasts for the next 48 hours
@@ -279,7 +377,13 @@ def fetch_48_hour_forecast(checkpoints, start_datetime, load_weight):
         microsecond=0
     )
 
-    weather_data = _fetch_weather_data(checkpoints)
+    if weather_data is None:
+        weather_data = fetch_weather_data(checkpoints, start_datetime)
+    else:
+        weather_data = _normalize_weather_locations(
+            weather_data,
+            len(checkpoints)
+        )
 
     updated_checkpoints = []
 

@@ -1,3 +1,4 @@
+
 import logging
 
 import requests
@@ -16,6 +17,7 @@ from routing.checkpoint_service import (
 )
 
 from weather.services import (
+    fetch_weather_data,
     fetch_weather_for_checkpoints,
     fetch_48_hour_forecast
 )
@@ -26,6 +28,25 @@ from recommendations.services import recommend_best_route
 
 
 logger = logging.getLogger(__name__)
+
+
+def _weather_unavailable_message(error):
+    status_code = getattr(
+        getattr(error, "response", None),
+        "status_code",
+        None
+    )
+
+    if status_code == 429:
+        return (
+            "Weather data is temporarily unavailable due to high demand. "
+            "Please try again later."
+        )
+
+    return (
+        "Weather data is temporarily unavailable. "
+        "Please try again later."
+    )
 
 
 @api_view(['GET'])
@@ -98,14 +119,12 @@ def analyze_trip(request):
             )
 
             route["checkpoint_count"] = len(checkpoints)
-
             route["checkpoints"] = checkpoints
 
             route_checkpoints.append(checkpoints)
-
             all_checkpoints.extend(checkpoints)
 
-        # Step 4: Initialize statuses.
+        # Step 4: Initialize weather and recommendation statuses.
 
         weather_status = "unavailable"
         weather_error = None
@@ -119,25 +138,45 @@ def analyze_trip(request):
             "recommended_route": None
         }
 
-        # Step 5: Fetch checkpoint weather.
+        # Step 5: Fetch weather only once for all checkpoints.
+
+        weather_data = None
+        weather_checkpoints = None
 
         if all_checkpoints:
 
             try:
 
-                weather_checkpoints = fetch_weather_for_checkpoints(
-                    all_checkpoints
+                weather_data = fetch_weather_data(
+                    all_checkpoints,
+                    trip_data["departure_datetime"]
                 )
-
-                weather_status = "available"
 
             except requests.RequestException as error:
 
-                weather_error = str(error)
+                weather_error = _weather_unavailable_message(error)
+                heatmap_error = weather_error
 
             except ValueError as error:
 
                 weather_error = str(error)
+                heatmap_error = weather_error
+
+            else:
+
+                try:
+
+                    weather_checkpoints = fetch_weather_for_checkpoints(
+                        all_checkpoints,
+                        weather_data=weather_data
+                    )
+
+                    weather_status = "available"
+
+                except ValueError as error:
+
+                    weather_error = str(error)
+                    heatmap_error = weather_error
 
         else:
 
@@ -145,7 +184,9 @@ def analyze_trip(request):
                 "No checkpoints were generated for the available routes."
             )
 
-        # Step 6: Calculate checkpoint risks.
+            heatmap_error = weather_error
+
+        # Step 6: Calculate checkpoint risks only when weather is available.
 
         if weather_status == "available":
 
@@ -171,12 +212,9 @@ def analyze_trip(request):
                     updated_checkpoint = checkpoint.copy()
 
                     updated_checkpoint["weather"] = weather
-
                     updated_checkpoint["risk"] = risk
 
-                    updated_checkpoints.append(
-                        updated_checkpoint
-                    )
+                    updated_checkpoints.append(updated_checkpoint)
 
                     current_index += 1
 
@@ -210,19 +248,21 @@ def analyze_trip(request):
                     "recommended_route": None
                 }
 
-        # Step 8: Fetch the 48-hour weather forecast.
+        # Step 8: Generate the 48-hour heatmap using the same weather response.
 
-        if all_checkpoints:
+        if all_checkpoints and weather_data is not None:
 
             try:
 
                 forecast_checkpoints = fetch_48_hour_forecast(
                     all_checkpoints,
                     trip_data["departure_datetime"],
-                    trip_data["load_weight"]
+                    trip_data["load_weight"],
+                    weather_data=weather_data
                 )
 
                 heatmap_status = "available"
+                heatmap_error = None
 
                 # Attach hourly forecasts to their respective routes.
 
@@ -244,9 +284,7 @@ def analyze_trip(request):
                             forecast_checkpoint["hourly_forecast"]
                         )
 
-                        updated_checkpoints.append(
-                            updated_checkpoint
-                        )
+                        updated_checkpoints.append(updated_checkpoint)
 
                         current_index += 1
 
@@ -254,15 +292,11 @@ def analyze_trip(request):
                         updated_checkpoints
                     )
 
-            except requests.RequestException as error:
-
-                heatmap_error = str(error)
-
             except ValueError as error:
 
                 heatmap_error = str(error)
 
-        else:
+        elif not all_checkpoints:
 
             heatmap_error = (
                 "No checkpoints are available for the weather heatmap."
@@ -311,14 +345,19 @@ def analyze_trip(request):
         )
 
         if status_code is None:
+
             error_detail = type(error).__name__
+
             logger.error(
                 "%s failed with %s",
                 provider_stage,
                 error_detail
             )
+
         else:
+
             error_detail = f"HTTP {status_code}"
+
             logger.error(
                 "%s failed with HTTP %s",
                 provider_stage,

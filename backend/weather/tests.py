@@ -1,4 +1,4 @@
-from datetime import datetime, timedelta
+from datetime import date, datetime, timedelta
 from unittest.mock import Mock, patch
 from zoneinfo import ZoneInfo
 
@@ -7,7 +7,9 @@ from django.test import SimpleTestCase
 from requests.exceptions import HTTPError
 
 from .services import (
+    _required_forecast_days,
     fetch_48_hour_forecast,
+    fetch_weather_data,
     fetch_weather_for_checkpoints
 )
 
@@ -98,7 +100,10 @@ class WeatherServiceTests(SimpleTestCase):
             "hourly": self.make_hourly(times)
         })
 
-        weather_result = fetch_weather_for_checkpoints([self.checkpoint])
+        weather_result = fetch_weather_for_checkpoints(
+            [self.checkpoint],
+            start_datetime=start
+        )
         forecast_result = fetch_48_hour_forecast(
             [self.checkpoint],
             start,
@@ -158,6 +163,111 @@ class WeatherServiceTests(SimpleTestCase):
         ])
 
         self.assertEqual(mock_get.call_count, 2)
+
+    @patch("weather.services.requests.get")
+    def test_duplicate_coordinates_are_requested_once_and_keep_checkpoint_order(
+        self,
+        mock_get
+    ):
+        checkpoints = [
+            self.checkpoint,
+            {
+                **self.checkpoint,
+                "checkpoint_number": 2,
+                "estimated_arrival": "2026-12-16T11:00:00+05:30"
+            },
+            {
+                **self.checkpoint,
+                "checkpoint_number": 3,
+                "latitude": 13.0,
+                "longitude": 78.0
+            }
+        ]
+        times = ["2026-12-16T10:00", "2026-12-16T11:00"]
+        first_location = self.make_hourly(times)
+        second_location = self.make_hourly(times)
+        second_location["temperature_2m"] = [28.0, 29.0]
+        mock_get.return_value = self.response([
+            {"hourly": first_location},
+            {"hourly": second_location}
+        ])
+
+        updated = fetch_weather_for_checkpoints(checkpoints)
+
+        self.assertEqual(
+            [
+                checkpoint["weather"]["temperature_c"]
+                for checkpoint in updated
+            ],
+            [18.0, 19.0, 28.0]
+        )
+        mock_get.assert_called_once()
+        self.assertEqual(
+            mock_get.call_args.kwargs["params"]["latitude"],
+            "12.97,13.0"
+        )
+        self.assertEqual(
+            mock_get.call_args.kwargs["params"]["longitude"],
+            "77.59,78.0"
+        )
+
+    def test_forecast_days_cover_departure_window_and_latest_eta(self):
+        timezone = ZoneInfo("Asia/Kolkata")
+        checkpoints = [{
+            **self.checkpoint,
+            "estimated_arrival": "2026-12-23T09:00:00+05:30"
+        }]
+        start = datetime(2026, 12, 20, 10, tzinfo=timezone)
+
+        forecast_days = _required_forecast_days(
+            checkpoints,
+            start,
+            date(2026, 12, 17)
+        )
+
+        self.assertEqual(forecast_days, 7)
+
+    def test_forecast_horizon_accepts_provider_maximum(self):
+        timezone = ZoneInfo("Asia/Kolkata")
+        start = datetime(2026, 12, 30, 10, tzinfo=timezone)
+
+        forecast_days = _required_forecast_days(
+            [self.checkpoint],
+            start,
+            date(2026, 12, 17)
+        )
+
+        self.assertEqual(forecast_days, 16)
+
+    def test_forecast_horizon_rejects_dates_beyond_provider_limit(self):
+        timezone = ZoneInfo("Asia/Kolkata")
+        start = datetime(2026, 12, 31, 10, tzinfo=timezone)
+
+        with self.assertRaisesRegex(ValueError, "16-day forecast limit"):
+            _required_forecast_days(
+                [self.checkpoint],
+                start,
+                date(2026, 12, 17)
+            )
+
+    @patch("weather.services._required_forecast_days", return_value=7)
+    @patch("weather.services.requests.get")
+    def test_calculated_forecast_days_are_sent_to_provider(
+        self,
+        mock_get,
+        mock_required_forecast_days
+    ):
+        timezone = ZoneInfo("Asia/Kolkata")
+        start = datetime(2026, 12, 20, 10, tzinfo=timezone)
+        mock_get.return_value = self.response({"hourly": {}})
+
+        fetch_weather_data([self.checkpoint], start)
+
+        self.assertEqual(
+            mock_get.call_args.kwargs["params"]["forecast_days"],
+            7
+        )
+        mock_required_forecast_days.assert_called_once()
 
     @patch("weather.services.requests.get")
     def test_matches_each_location_to_its_checkpoint(self, mock_get):
