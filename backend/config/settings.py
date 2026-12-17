@@ -305,3 +305,15 @@ CSRF_TRUSTED_ORIGINS = env_list(
 # --------------------------------------------------
 
 DEFAULT_AUTO_FIELD = "django.db.models.BigAutoField"
+
+
+# --------------------------------------------------
+# CACHE CONFIGURATION
+# --------------------------------------------------
+
+CACHES = {
+    "default": {
+        "BACKEND": "django.core.cache.backends.locmem.LocMemCache",
+        "LOCATION": "stormroute-weather-cache",
+    }
+}

@@ -1,6 +1,9 @@
+import hashlib
+import json
 import requests
 
 from datetime import datetime, timedelta
+from django.core.cache import cache
 import math
 from zoneinfo import ZoneInfo
 
@@ -8,8 +11,64 @@ from risk_engine.services import calculate_checkpoint_risk
 
 
 OPEN_METEO_URL = "https://api.open-meteo.com/v1/forecast"
+_WEATHER_CACHE_TIMEOUT = 900
+_WEATHER_API_PARAMS = {
+    "hourly": (
+        "temperature_2m,"
+        "rain,"
+        "snowfall,"
+        "wind_speed_10m,"
+        "weather_code"
+    ),
+    "wind_speed_unit": "mph",
+    "precipitation_unit": "inch",
+    "timezone": "Asia/Kolkata",
+    "forecast_days": 16
+}
 
 INDIA_TIMEZONE = ZoneInfo("Asia/Kolkata")
+
+
+def _weather_cache_key(params):
+    cache_data = json.dumps(
+        {"url": OPEN_METEO_URL, "params": params},
+        sort_keys=True,
+        separators=(",", ":")
+    ).encode("utf-8")
+    return "stormroute:open-meteo:" + hashlib.sha256(cache_data).hexdigest()
+
+
+def _fetch_weather_data(checkpoints):
+    params = {
+        "latitude": ",".join(
+            str(checkpoint["latitude"])
+            for checkpoint in checkpoints
+        ),
+        "longitude": ",".join(
+            str(checkpoint["longitude"])
+            for checkpoint in checkpoints
+        ),
+        **_WEATHER_API_PARAMS
+    }
+    cache_key = _weather_cache_key(params)
+    cached_weather_data = cache.get(cache_key)
+
+    if cached_weather_data is not None:
+        return cached_weather_data
+
+    response = requests.get(
+        OPEN_METEO_URL,
+        params=params,
+        timeout=60
+    )
+    response.raise_for_status()
+    weather_data = _normalize_weather_locations(
+        response.json(),
+        len(checkpoints)
+    )
+    cache.set(cache_key, weather_data, timeout=_WEATHER_CACHE_TIMEOUT)
+    return weather_data
+
 
 def _normalize_weather_locations(weather_data, checkpoint_count):
     if isinstance(weather_data, dict):
@@ -63,44 +122,7 @@ def fetch_weather_for_checkpoints(checkpoints):
     if not checkpoints:
         return []
 
-    latitudes = []
-    longitudes = []
-
-    for checkpoint in checkpoints:
-
-        latitudes.append(str(checkpoint["latitude"]))
-        longitudes.append(str(checkpoint["longitude"]))
-
-    params = {
-        "latitude": ",".join(latitudes),
-        "longitude": ",".join(longitudes),
-
-        "hourly": (
-            "temperature_2m,"
-            "rain,"
-            "snowfall,"
-            "wind_speed_10m,"
-            "weather_code"
-        ),
-
-        "wind_speed_unit": "mph",
-        "precipitation_unit": "inch",
-        "timezone": "Asia/Kolkata",
-        "forecast_days": 16
-    }
-
-    response = requests.get(
-        OPEN_METEO_URL,
-        params=params,
-        timeout=60
-    )
-
-    response.raise_for_status()
-
-    weather_data = _normalize_weather_locations(
-        response.json(),
-        len(checkpoints)
-    )
+    weather_data = _fetch_weather_data(checkpoints)
 
     updated_checkpoints = []
 
@@ -243,49 +265,7 @@ def fetch_48_hour_forecast(checkpoints, start_datetime, load_weight):
         microsecond=0
     )
 
-    latitudes = []
-    longitudes = []
-
-    for checkpoint in checkpoints:
-
-        latitudes.append(str(checkpoint["latitude"]))
-        longitudes.append(str(checkpoint["longitude"]))
-
-    params = {
-
-        "latitude": ",".join(latitudes),
-
-        "longitude": ",".join(longitudes),
-
-        "hourly": (
-            "temperature_2m,"
-            "rain,"
-            "snowfall,"
-            "wind_speed_10m,"
-            "weather_code"
-        ),
-
-        "wind_speed_unit": "mph",
-
-        "precipitation_unit": "inch",
-
-        "timezone": "Asia/Kolkata",
-
-        "forecast_days": 16
-    }
-
-    response = requests.get(
-        OPEN_METEO_URL,
-        params=params,
-        timeout=60
-    )
-
-    response.raise_for_status()
-
-    weather_data = _normalize_weather_locations(
-        response.json(),
-        len(checkpoints)
-    )
+    weather_data = _fetch_weather_data(checkpoints)
 
     updated_checkpoints = []
 

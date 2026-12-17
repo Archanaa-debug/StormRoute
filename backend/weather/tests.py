@@ -2,7 +2,9 @@ from datetime import datetime, timedelta
 from unittest.mock import Mock, patch
 from zoneinfo import ZoneInfo
 
+from django.core.cache import cache
 from django.test import SimpleTestCase
+from requests.exceptions import HTTPError
 
 from .services import (
     fetch_48_hour_forecast,
@@ -13,6 +15,7 @@ from .services import (
 class WeatherServiceTests(SimpleTestCase):
 
     def setUp(self):
+        cache.clear()
         self.checkpoint = {
             "checkpoint_number": 1,
             "latitude": 12.97,
@@ -71,6 +74,64 @@ class WeatherServiceTests(SimpleTestCase):
             mock_get.call_args.kwargs["params"]["precipitation_unit"],
             "inch"
         )
+
+    @patch("weather.services.requests.get")
+    def test_successful_weather_response_is_cached(self, mock_get):
+        hourly = self.make_hourly(["2026-12-16T10:30"])
+        mock_get.return_value = self.response({"hourly": hourly})
+
+        first_result = fetch_weather_for_checkpoints([self.checkpoint])
+        second_result = fetch_weather_for_checkpoints([self.checkpoint])
+
+        self.assertEqual(first_result, second_result)
+        mock_get.assert_called_once()
+
+    @patch("weather.services.requests.get")
+    def test_weather_functions_share_cached_response(self, mock_get):
+        timezone = ZoneInfo("Asia/Kolkata")
+        start = datetime(2026, 12, 16, 10, tzinfo=timezone)
+        times = [
+            (start.replace(tzinfo=None) + timedelta(hours=hour)).isoformat()
+            for hour in range(49)
+        ]
+        mock_get.return_value = self.response({
+            "hourly": self.make_hourly(times)
+        })
+
+        weather_result = fetch_weather_for_checkpoints([self.checkpoint])
+        forecast_result = fetch_48_hour_forecast(
+            [self.checkpoint],
+            start,
+            35000
+        )
+
+        self.assertEqual(len(forecast_result[0]["hourly_forecast"]), 49)
+        self.assertIn("weather", weather_result[0])
+        mock_get.assert_called_once()
+
+    @patch("weather.services.requests.get")
+    def test_failed_weather_response_is_not_cached(self, mock_get):
+        response = self.response({})
+        response.raise_for_status.side_effect = HTTPError("provider failure")
+        mock_get.return_value = response
+
+        for _ in range(2):
+            with self.assertRaises(HTTPError):
+                fetch_weather_for_checkpoints([self.checkpoint])
+
+        self.assertEqual(mock_get.call_count, 2)
+
+    @patch("weather.services.requests.get")
+    def test_different_coordinates_use_different_cache_entries(self, mock_get):
+        hourly = self.make_hourly(["2026-12-16T10:30"])
+        mock_get.return_value = self.response({"hourly": hourly})
+
+        fetch_weather_for_checkpoints([self.checkpoint])
+        fetch_weather_for_checkpoints([
+            {**self.checkpoint, "latitude": 13.0}
+        ])
+
+        self.assertEqual(mock_get.call_count, 2)
 
     @patch("weather.services.requests.get")
     def test_matches_each_location_to_its_checkpoint(self, mock_get):
